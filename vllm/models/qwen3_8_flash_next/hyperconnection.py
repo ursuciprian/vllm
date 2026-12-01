@@ -21,12 +21,20 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.weight_transfer import allocate_weights
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.b12x import (
     set_b12x_preparation_provider,
     B12xPreparationUnit,
     B12xWorkload,
     PreparationResourceUnavailableError,
+    b12x_layer,
     get_b12x_hyperconnection,
+    run_b12x_blockscaled_linear,
+)
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _resolve_layer_name,
+    direct_register_custom_op,
 )
 
 logger = init_logger(__name__)
@@ -314,6 +322,181 @@ class HyperConnectionWorkspace(nn.Module):
         )
 
 
+@triton.jit
+def _hc_up_gate_mean_prefill_kernel(
+    b_ptr,
+    w_ptr,
+    sc_ptr,
+    norm_ptr,
+    out_ptr,
+    M,
+    b_stride_m,
+    w_stride_n,
+    sc_stride_n,
+    norm_stride_m,
+    out_stride_m,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    STREAMS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(M, BLOCK_M)
+    num_h = H // BLOCK_H
+    num_pid_in_group = GROUP_M * num_h
+    group_id = pid // num_pid_in_group
+    first_m = group_id * GROUP_M
+    group_size_m = min(num_m - first_m, GROUP_M)
+    m_tile = first_m + (pid % group_size_m)
+    h_tile = (pid % num_pid_in_group) // group_size_m
+
+    rm = m_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    rh = h_tile * BLOCK_H + tl.arange(0, BLOCK_H)
+    m_mask = rm < M
+    k_local = tl.arange(0, BLOCK_K)
+    total = tl.zeros((BLOCK_M, BLOCK_H), dtype=tl.float32)
+
+    for s in range(0, STREAMS):
+        acc = tl.zeros((BLOCK_M, BLOCK_H), dtype=tl.float32)
+        w_rows = s * H + rh
+        for kb in range(0, K // BLOCK_K):
+            rk = kb * BLOCK_K + k_local
+            b_tile = tl.load(
+                b_ptr + rm[:, None].to(tl.int64) * b_stride_m + rk[None, :],
+                mask=m_mask[:, None],
+                other=0.0,
+                eviction_policy="evict_last",
+            )
+            w_u8 = tl.load(
+                w_ptr + w_rows[:, None].to(tl.int64) * w_stride_n + rk[None, :],
+                eviction_policy="evict_last",
+            )
+            sc_u8 = tl.load(
+                sc_ptr + w_rows.to(tl.int64) * sc_stride_n + kb,
+                eviction_policy="evict_last",
+            ).to(tl.int32)
+            sc_bf16 = tl.where(
+                sc_u8 == 0,
+                5.877471754111438e-39,
+                tl.where(sc_u8 == 255, float("inf"), (sc_u8 << 23).to(tl.float32, bitcast=True)),
+            ).to(tl.bfloat16)
+            w_bf16 = w_u8.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16) * sc_bf16[:, None]
+            acc = tl.dot(b_tile, tl.trans(w_bf16), acc)
+        norm_s = tl.load(
+            norm_ptr + rm[:, None].to(tl.int64) * norm_stride_m + (s * H + rh)[None, :],
+            mask=m_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        gate = tl.sigmoid(acc).to(tl.bfloat16)
+        prod = (gate * norm_s).to(tl.bfloat16)
+        total += prod.to(tl.float32)
+
+    out_val = (total * (1.0 / STREAMS)).to(tl.bfloat16)
+    tl.store(
+        out_ptr + rm[:, None].to(tl.int64) * out_stride_m + rh[None, :],
+        out_val,
+        mask=m_mask[:, None],
+    )
+
+
+def _hc_up_gate_mean_op(
+    bottleneck: torch.Tensor,
+    normalized: torch.Tensor,
+    out: torch.Tensor,
+    up_layer_name: LayerNameType,
+    plan_handle: int,
+    hc_count: int,
+    hidden_size: int,
+    lora_rank: int,
+) -> None:
+    m_rows = int(bottleneck.shape[0])
+    if m_rows == 0:
+        return
+    up_layer = b12x_layer(_resolve_layer_name(up_layer_name))
+    packed = getattr(up_layer, "b12x_mxfp8_packed_weight", None)
+    if (
+        m_rows >= 128
+        and not torch.cuda.is_current_stream_capturing()
+        and packed is not None
+        and bottleneck.is_cuda
+        and normalized.is_cuda
+        and out.is_cuda
+        and bottleneck.dtype == torch.bfloat16
+        and normalized.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and hidden_size % 64 == 0
+        and lora_rank % 32 == 0
+    ):
+        w_vals = packed.weight.values
+        sc_rows = packed.weight.scale_rows.reshape(packed.out_features, -1)
+        b_2d = bottleneck.reshape(m_rows, lora_rank).contiguous()
+        n_2d = normalized.reshape(m_rows, hc_count * hidden_size).contiguous()
+        BLOCK_M = 64
+        BLOCK_H = 64
+        BLOCK_K = 32
+        grid = (triton.cdiv(m_rows, BLOCK_M) * (hidden_size // BLOCK_H),)
+        _hc_up_gate_mean_prefill_kernel[grid](
+            b_2d,
+            w_vals.view(torch.uint8),
+            sc_rows.view(torch.uint8),
+            n_2d,
+            out,
+            m_rows,
+            b_2d.stride(0),
+            w_vals.stride(0),
+            sc_rows.stride(0),
+            n_2d.stride(0),
+            out.stride(0),
+            H=hidden_size,
+            K=lora_rank,
+            STREAMS=hc_count,
+            BLOCK_M=BLOCK_M,
+            BLOCK_H=BLOCK_H,
+            BLOCK_K=BLOCK_K,
+            GROUP_M=8,
+            num_stages=2,
+            num_warps=4,
+        )
+        return
+    gate_logits = run_b12x_blockscaled_linear(
+        bottleneck,
+        None,
+        hc_count * hidden_size,
+        up_layer_name,
+    )
+    torch.ops.b12x.hyperconnection_gate_mean(
+        normalized,
+        gate_logits,
+        out,
+        plan_handle,
+    )
+
+
+def _hc_up_gate_mean_fake(
+    bottleneck: torch.Tensor,
+    normalized: torch.Tensor,
+    out: torch.Tensor,
+    up_layer_name: LayerNameType,
+    plan_handle: int,
+    hc_count: int,
+    hidden_size: int,
+    lora_rank: int,
+) -> None:
+    del bottleneck, normalized, out, up_layer_name, plan_handle, hc_count, hidden_size, lora_rank
+
+
+direct_register_custom_op(
+    op_name="qwen3_8_flash_next_hc_up_gate_mean",
+    op_func=_hc_up_gate_mean_op,
+    fake_impl=_hc_up_gate_mean_fake,
+    mutates_args=("out",),
+)
+
+
 class GatedResidual(nn.Module):
     """Learned HC mixer with B12X pointwise and residual kernels."""
 
@@ -551,11 +734,28 @@ class GatedResidual(nn.Module):
         bottleneck = api.run_scaled_silu(
             projected_down, binding=self._binding(normalized, "scaled_silu")
         )
+        gate_mean_binding = self._binding(normalized, "gate_mean")
+        if (
+            envs.VLLM_QWEN38_FUSED_HC_UP
+            and getattr(self.input_mix_weight_up, "b12x_layer_name", None)
+            is not None
+        ):
+            torch.ops.vllm.qwen3_8_flash_next_hc_up_gate_mean(
+                bottleneck,
+                normalized,
+                gate_mean_binding.block_input_capacity,
+                self.input_mix_weight_up.b12x_layer_name,
+                gate_mean_binding.plan.handle,
+                self.hc_count,
+                self.hidden_size,
+                self.lora_rank,
+            )
+            return gate_mean_binding.block_input_capacity[: normalized.shape[0]], injection
         gate_logits = self.input_mix_weight_up(bottleneck)
         block_input = api.run_gate_mean(
             normalized,
             gate_logits,
-            binding=self._binding(normalized, "gate_mean"),
+            binding=gate_mean_binding,
         )
         return block_input, injection
 

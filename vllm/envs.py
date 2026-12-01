@@ -216,6 +216,8 @@ if TYPE_CHECKING:
     VLLM_MTP_NVFP4_LM_HEAD: bool = True
     VLLM_MTP_DRAFT_VOCAB: str = ""
     VLLM_QWEN38_HC_MXFP8: str = "off"
+    VLLM_QWEN38_FUSED_HC_UP: bool = False
+    VLLM_FUSED_SHARED_EXPERT_GATE: bool = True
     VLLM_QWEN38_B12X_GEMV: str = "off"
     VLLM_QWEN3_8_FLASH_NEXT_OVERLAP: bool = True
     VLLM_B12X_MLA_CKV_GATHER: bool = False
@@ -226,6 +228,8 @@ if TYPE_CHECKING:
     VLLM_PLE_MMAP: bool = False
     VLLM_PLE_MMAP_KEEPALIVE_MS: int = 0
     VLLM_PLE_MMAP_PREFILL_WILLNEED: bool = False
+    VLLM_PLE_MMAP_STREAM_GATHER: bool = False
+    VLLM_PLE_MMAP_STREAM_WILLNEED: bool = True
     VLLM_GDN_SHARED_PREFILL_STAGING: bool = False
     VLLM_GDN_PREFILL_VIEWS: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
@@ -1803,8 +1807,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_QWEN38_HC_MXFP8": env_with_choices(
         "VLLM_QWEN38_HC_MXFP8",
         "off",
-        ["hc,gate", "gate,hc", "hc", "gate", "mtp", "hc,mtp", "off"],
+        ["hc,gate", "gate,hc", "hc", "gate", "mtp", "hc,mtp", "hc,mtp_attn", "mtp_attn", "off"],
         case_sensitive=False,
+    ),
+    # Qwen3.8-Flash-Next: fuse HC up-projection and gate-mean reduction into a single kernel.
+    "VLLM_QWEN38_FUSED_HC_UP": lambda: bool(
+        int(os.getenv("VLLM_QWEN38_FUSED_HC_UP", "0"))
+    ),
+    # Fuse post-MoE unquantized shared_expert_gate dot + sigmoid + scale into one kernel.
+    "VLLM_FUSED_SHARED_EXPERT_GATE": lambda: bool(
+        int(os.getenv("VLLM_FUSED_SHARED_EXPERT_GATE", "1"))
     ),
     # Qwen3.8-Flash-Next: b12x SIMT GEMV for decode rows <= 8 of BF16 projections
     # (models/qwen3_8_flash_next/b12x_gemv.py): mtp = draft self_attn qkv/o_proj,
@@ -1857,6 +1869,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # read at device queue depth. Same rows, host side only. Read by ple_mmap.py.
     "VLLM_PLE_MMAP_PREFILL_WILLNEED": lambda: bool(
         int(os.getenv("VLLM_PLE_MMAP_PREFILL_WILLNEED", "0"))
+    ),
+    # Page-cache PLE reader: decode-sized gathers run as a CUDA host function queued
+    # between the ids copy and the lookup, eliminating host-GPU sync stalls.
+    "VLLM_PLE_MMAP_STREAM_GATHER": lambda: bool(
+        int(os.getenv("VLLM_PLE_MMAP_STREAM_GATHER", "0"))
+    ),
+    "VLLM_PLE_MMAP_STREAM_WILLNEED": lambda: bool(
+        int(os.getenv("VLLM_PLE_MMAP_STREAM_WILLNEED", "1"))
     ),
     # b12x GDN prefill: one staging buffer set (sized to max_num_batched_tokens) shared
     # by all GDN layers instead of one per layer. Same kernels and numerics; frees
@@ -2550,6 +2570,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PLE_MMAP_KEEPALIVE_MS",
         # Host-side prefill readahead of the PLE reader; same rows, no graph change.
         "VLLM_PLE_MMAP_PREFILL_WILLNEED",
+        # Stream-ordered PLE gather: host-side only, same plans and graphs.
+        "VLLM_PLE_MMAP_STREAM_GATHER",
+        "VLLM_PLE_MMAP_STREAM_WILLNEED",
         # Shared GDN prefill staging: buffer ownership inside a custom op, no graph change.
         "VLLM_GDN_SHARED_PREFILL_STAGING",
         # GDN prefill views: inside a custom op, same plans, no graph change.

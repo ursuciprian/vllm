@@ -34,6 +34,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import Qwen2MoeConfig
 
+import vllm.envs as envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
@@ -47,7 +48,9 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
+from vllm.triton_utils import tl, triton
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
@@ -68,6 +71,39 @@ from .utils import (
 )
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _fused_shared_expert_gate_mul_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    x_row_stride,
+    out_row_stride,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    x_row = x_ptr + row * x_row_stride
+    out_row = out_ptr + row * out_row_stride
+    acc = tl.zeros((), dtype=tl.float32)
+    for k_start in range(0, K, BLOCK_K):
+        cols = k_start + tl.arange(0, BLOCK_K)
+        mask = cols < K
+        x_val = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
+        w_val = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        acc += tl.sum(x_val * w_val, axis=0)
+    gate = (
+        tl.sigmoid(acc.to(out_ptr.dtype.element_ty).to(tl.float32))
+        .to(out_ptr.dtype.element_ty)
+        .to(tl.float32)
+    )
+    for k_start in range(0, K, BLOCK_K):
+        cols = k_start + tl.arange(0, BLOCK_K)
+        mask = cols < K
+        o_ptrs = out_row + cols
+        o_val = tl.load(o_ptrs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(o_ptrs, (gate * o_val).to(out_ptr.dtype.element_ty), mask=mask)
 
 
 class Qwen2MoeMLP(nn.Module):
@@ -113,7 +149,38 @@ class Qwen2MoeMLP(nn.Module):
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
-            out = F.sigmoid(self.expert_gate(x)[0]) * out
+            if (
+                envs.VLLM_FUSED_SHARED_EXPERT_GATE
+                and x.is_cuda
+                and out.is_cuda
+                and x.ndim == 2
+                and out.shape == x.shape
+                and out.dtype == x.dtype
+                and x.dtype in (torch.bfloat16, torch.float16)
+                and x.stride(-1) == 1
+                and out.stride(-1) == 1
+                and isinstance(
+                    getattr(self.expert_gate, "quant_method", None),
+                    UnquantizedLinearMethod,
+                )
+                and getattr(self.expert_gate, "bias", None) is None
+                and self.expert_gate.weight.shape == (1, x.shape[1])
+                and self.expert_gate.weight.is_contiguous()
+            ):
+                m_rows, k_cols = x.shape
+                if m_rows > 0:
+                    _fused_shared_expert_gate_mul_kernel[(m_rows,)](
+                        x,
+                        self.expert_gate.weight,
+                        out,
+                        x.stride(0),
+                        out.stride(0),
+                        K=k_cols,
+                        BLOCK_K=1024,
+                        num_warps=4,
+                    )
+            else:
+                out = F.sigmoid(self.expert_gate(x)[0]) * out
 
         return out
 
