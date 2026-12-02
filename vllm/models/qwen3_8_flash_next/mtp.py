@@ -785,6 +785,9 @@ class Qwen3_8FlashNextMTP(
 
         from .hyperconnection import maybe_route_hc_mxfp8
 
+        for _layer in self.model.layers:
+            for _proj in ("qkv_proj", "o_proj"):
+                maybe_route_hc_mxfp8(getattr(_layer.self_attn, _proj), "mtp_attn")
         for _name, _module in self.model.named_modules():
             if isinstance(_module, LinearBase) and ".fc_" not in f".{_name}":
                 maybe_route_hc_mxfp8(_module, "mtp")
